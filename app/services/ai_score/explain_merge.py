@@ -54,15 +54,21 @@ def summary(explain: dict | None) -> dict | None:
         return None
     if explain.get("status") != "ok":
         return {"status": explain.get("status") or "error", "error": explain.get("error")}
-    removed, top = 0, {}
+    removed, top, scopes = 0, {}, {}
     for s in SCOPES:
         sc = (explain.get("scopes") or {}).get(s) or {}
-        for r in rule_list(sc):
+        if not sc or sc.get("missing_images"):
+            continue
+        rules = rule_list(sc)
+        for r in rules:
             if r["kind"] == "removed":
                 removed += r["n"]
                 top[r["rule"]] = top.get(r["rule"], 0) + r["n"]
+        # per-scope data for the run overview: funnel counts + which rules hit this assessment
+        scopes[s] = {"funnel": [{"label": f.get("label"), "count": f.get("count", 0)} for f in sc.get("funnel") or []],
+                     "rules": rules, "score": sc.get("score")}
     return {"status": "ok", "removed": removed, "mismatch": bool(explain.get("attribution_mismatch")),
-            "top_rule": max(top.items(), key=lambda kv: kv[1])[0] if top else None}
+            "top_rule": max(top.items(), key=lambda kv: kv[1])[0] if top else None, "scopes": scopes}
 
 
 def merge(detail: dict, explain: dict | None, explain_state: str) -> dict:

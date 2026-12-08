@@ -179,3 +179,9 @@ table.data td.ais-wrap { white-space: normal; }
 .ais-json { max-height: 420px; overflow: auto; padding: 10px; border-radius: 8px; background: var(--code-bg); color: var(--code-text); white-space: pre-wrap; word-break: break-word; }
 .ais-disagree td { background: color-mix(in srgb, var(--warn) 10%, transparent); }
 .ais-funnel .ais-funnel-label .pill { white-space: nowrap; margin-right: 4px; }
+.ais-ov-grid { display: grid; grid-template-columns: 1fr; gap: 18px; }
+@media (min-width: 1400px) { .ais-ov-grid { grid-template-columns: 1fr 1fr; } }
+.ais-ov-grid .ais-funnel { max-width: none; }
+.ais-ov-step { grid-template-columns: minmax(0, 1fr) clamp(80px, 22%, 260px) 44px auto !important; }
+.ais-ov-filters select { width: auto; max-width: 230px; }
+.ais-picked { outline: 2px solid var(--accent); }

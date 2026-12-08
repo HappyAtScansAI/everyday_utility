@@ -26,6 +26,8 @@ export async function mount(root, { service }) {
   let st = await get(`${API}/status`);
   let current = null;   // the run on screen
   let pollTimer = null;
+  // run overview: scope shown + the filter applied to the assessments list (step / rule / quick filters)
+  const view = { scope: 'exterior', pick: null, condition: '', stored: '', complete: '', flag: '' };
 
   /* ---------------- settings strip ---------------- */
   const baseInput = h('input', { type: 'text', class: 'mono', value: st.base_url, 'aria-label': 'Score API base URL',
@@ -186,11 +188,105 @@ export async function mount(root, { service }) {
         h('span', { class: 'muted' }, `${ex.explained}/${c.total} explained`),
         ex.state === 'lost' && h('span', { class: 'muted' }, '(the server restarted while it ran)')),
       ex.error && h('pre', { class: 'ais-json mono small' }, ex.error))));
-    clear(resultsBox, summaryTable(r));
+    clear(resultsBox, overviewCard(r), summaryTable(r));
+  }
+
+  /* ---------------- run overview: funnel + rules across all assessments, click to filter ---------------- */
+  const KIND_LABEL = { removed: 'removed', suppressed: 'kept, not deducted', upstream: 'rejected by AICDB' };
+
+  function explained(r) {
+    return r.uuids.map((u) => ({ u, e: r.explain_results?.[u]?.scopes?.[view.scope] })).filter((x) => x.e);
+  }
+
+  function matches(r, u) {
+    const x = r.results?.[u];
+    const sc = r.explain_results?.[u]?.scopes?.[view.scope];
+    const p = view.pick;
+    if (p?.type === 'step') {
+      const f = sc?.funnel || [];
+      if (!(f[p.index - 1] && f[p.index] && f[p.index - 1].count - f[p.index].count > 0)) return false;
+    }
+    if (p?.type === 'rule' && !(sc?.rules || []).some((rr) => rr.rule === p.rule && rr.kind === p.kind)) return false;
+    if (view.condition && x?.[view.scope]?.condition !== view.condition) return false;
+    if (view.stored && String(!!x?.persisted) !== view.stored) return false;
+    if (view.complete && String(!!x?.complete) !== view.complete) return false;
+    if (view.flag === 'error' && x?.status === 'ok') return false;
+    if (view.flag === 'mismatch' && !r.explain_results?.[u]?.mismatch) return false;
+    if (view.flag === 'no-angle' && !(x?.[view.scope]?.missing_car_angle > 0)) return false;
+    return true;
+  }
+
+  function overviewCard(r) {
+    const rows = explained(r);
+    const pick = (p) => { view.pick = p; render(); resultsBox.querySelector('.ais-table')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); };
+    const scopeSeg = segmented([{ value: 'exterior', label: 'Exterior' }, { value: 'interior', label: 'Interior' }], view.scope,
+      (v) => { view.scope = v; if (view.pick) view.pick = null; render(); });
+
+    // funnel: totals per step + assessments that lost damages at that step
+    const labels = rows[0]?.e.funnel.map((f) => f.label) || [];
+    const steps = labels.map((label, i) => {
+      let total = 0; let withAny = 0; let lost = 0;
+      for (const { e } of rows) {
+        const c = e.funnel[i]?.count || 0;
+        total += c; if (c > 0) withAny += 1;
+        if (i > 0 && (e.funnel[i - 1]?.count || 0) - c > 0) lost += 1;
+      }
+      return { label, total, withAny, lost, i };
+    });
+    const maxT = Math.max(1, ...steps.map((x) => x.total));
+    const funnelEl = h('div', { class: 'stack' }, h('b', { class: 'small' }, `Damages left after each step — ${rows.length} assessment(s)`),
+      !steps.length ? h('p', { class: 'muted small' }, r.explain?.state === 'off' ? 'The rule explainer was off for this run.' : 'No explained assessments yet.')
+        : h('ol', { class: 'ais-funnel' }, steps.map((x) => h('li', { class: 'ais-ov-step' },
+          h('span', { class: 'ais-funnel-label' }, x.label, h('span', { class: 'muted small' }, ` · ${x.withAny} with damages`)),
+          h('span', { class: 'ais-bar-track', 'aria-hidden': 'true' }, h('span', { class: 'ais-bar-fill', style: { width: `${Math.max(2, (100 * x.total) / maxT)}%` } })),
+          h('b', {}, x.total),
+          x.i > 0 && x.lost ? h('button', { type: 'button', class: `btn sm ${view.pick?.type === 'step' && view.pick.index === x.i ? 'primary' : ''}`,
+            title: `Show the ${x.lost} assessment(s) that lost damages at "${x.label}"`,
+            onclick: () => pick({ type: 'step', index: x.i, label: x.label }) }, `${x.lost} lost here →`) : h('span', {})))));
+
+    // rules: how many assessments each rule hit
+    const agg = new Map();
+    for (const { u, e } of rows) {
+      for (const rr of e.rules || []) {
+        const k = `${rr.kind}|${rr.rule}`;
+        const a = agg.get(k) || { rule: rr.rule, kind: rr.kind, n: 0, uuids: new Set() };
+        a.n += rr.n; a.uuids.add(u); agg.set(k, a);
+      }
+    }
+    const order = { removed: 0, suppressed: 1, upstream: 2 };
+    const rules = [...agg.values()].sort((a, b) => order[a.kind] - order[b.kind] || b.uuids.size - a.uuids.size);
+    const maxA = Math.max(1, ...rules.map((x) => x.uuids.size));
+    const rulesEl = h('div', { class: 'stack' }, h('b', { class: 'small' }, 'Which rules hit which assessments (click to list them)'),
+      !rules.length ? h('p', { class: 'muted small' }, 'No rule removed anything.')
+        : h('ol', { class: 'ais-funnel' }, rules.map((x) => h('li', { class: 'ais-ov-step' },
+          h('button', { type: 'button', class: `btn sm ghost ais-funnel-label ${view.pick?.type === 'rule' && view.pick.rule === x.rule && view.pick.kind === x.kind ? 'ais-picked' : ''}`,
+            title: `Show the ${x.uuids.size} assessment(s) hit by: ${x.rule}`,
+            onclick: () => pick({ type: 'rule', rule: x.rule, kind: x.kind, label: x.rule }) },
+            h('span', { class: `pill ${STATUS_PILL[x.kind]}` }, KIND_LABEL[x.kind]), ' ', x.rule),
+          h('span', { class: 'ais-bar-track', 'aria-hidden': 'true' }, h('span', { class: 'ais-bar-fill', style: { width: `${Math.max(2, (100 * x.uuids.size) / maxA)}%` } })),
+          h('b', { title: `${x.uuids.size} assessment(s), ${x.n} damage(s)` }, `${x.uuids.size}`),
+          h('span', { class: 'muted small' }, `${x.n} dmg`)))));
+
+    const sel = (key, label, opts) => h('select', { 'aria-label': label, value: view[key], onchange: (e) => { view[key] = e.target.value; render(); } },
+      opts.map(([v, t]) => h('option', { value: v }, t)));
+    const conditions = [...new Set(r.uuids.map((u) => r.results?.[u]?.[view.scope]?.condition).filter(Boolean))].sort();
+    const shown = r.uuids.filter((u) => matches(r, u)).length;
+    const active = view.pick || view.condition || view.stored || view.complete || view.flag;
+    return h('div', { class: 'card' }, h('div', { class: 'card-body stack' },
+      h('div', { class: 'row ais-ov-filters' }, h('h2', {}, 'Run overview'), scopeSeg, h('span', { style: { flex: 1 } }),
+        sel('condition', 'Condition', [['', `${view.scope} condition: all`], ...conditions.map((c) => [c, c])]),
+        sel('stored', 'Stored', [['', 'stored: all'], ['true', 'stored in Mongo'], ['false', 'not stored']]),
+        sel('complete', 'Complete', [['', 'complete: all'], ['true', 'complete'], ['false', 'incomplete']]),
+        sel('flag', 'Flags', [['', 'flags: none'], ['no-angle', 'missing car angle'], ['mismatch', 'explainer mismatch'], ['error', 'errors']])),
+      h('div', { class: 'ais-ov-grid' }, funnelEl, rulesEl),
+      active && h('div', { class: 'row' },
+        view.pick && h('span', { class: 'pill run' }, `${view.scope} · ${view.pick.type === 'step' ? `lost damages at "${view.pick.label}"` : `hit by "${view.pick.label}"`}`),
+        h('span', { class: 'small' }, `showing ${shown} of ${r.uuids.length} assessment(s)`),
+        h('button', { type: 'button', class: 'btn sm', onclick: () => { Object.assign(view, { pick: null, condition: '', stored: '', complete: '', flag: '' }); render(); } }, '✕ Clear filters'))));
   }
 
   function summaryTable(r) {
-    const rows = r.uuids.map((u) => ({ u, x: r.results?.[u] }));
+    const rows = r.uuids.filter((u) => matches(r, u)).map((u) => ({ u, x: r.results?.[u] }));
     return h('div', { class: 'card' }, h('div', { class: 'table-wrap', style: { maxHeight: 'none' } }, h('table', { class: 'data ais-table' },
       h('thead', {}, h('tr', {}, ['Assessment', 'Status', 'Exterior', 'Interior', 'Stored', 'Complete', 'Labeler override', 'Comments', 'Damages', 'Why removed', 'Time']
         .map((t) => h('th', {}, t)))),
