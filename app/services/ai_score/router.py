@@ -12,10 +12,12 @@ import io
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel, Field, ValidationError
@@ -25,7 +27,8 @@ from app.core import audit, context
 from app.core.jobs import JobConflict
 
 from . import commands, explain_merge, store, token_store
-from .api_runner import SCOPES, runs, summary
+from . import images as img
+from .api_runner import IMAGE_FIELDS, SCOPES, runs, summary
 from .settings import TAG_VALUES
 from .images import make_thumb
 from .uuids import MAX_UUIDS, parse_uuids, valid_uuid
@@ -366,6 +369,69 @@ def get_image(run_id: str, uuid: str, image_key: str, size: str = "full"):
     if full is None:
         raise HTTPException(404, "image not downloaded")
     return FileResponse(full, media_type=IMAGE_TYPES[full.suffix[1:]], headers=dict(IMAGE_HEADERS))
+
+
+class FetchImageRequest(BaseModel):
+    aicdb_token: str | None = None    # empty = the remembered AICDB token, else the remembered score token
+
+
+_fetch_locks: dict = {}
+_fetch_locks_guard = threading.Lock()
+
+
+def _fetch_lock(*key) -> threading.Lock:
+    with _fetch_locks_guard:
+        return _fetch_locks.setdefault(key, threading.Lock())
+
+
+@router.post("/runs/{run_id}/assessments/{uuid}/images/{image_key}/fetch")
+def fetch_image(run_id: str, uuid: str, image_key: str, payload: Any = Body(None)):
+    """Downloads one image NOW (the one the user clicked) instead of waiting for the queue. Returns the image
+    entry's download fields (file, thumb, sizes, download, download_error)."""
+    body = _validated(FetchImageRequest, payload or {})
+    if not IMAGE_KEY_RE.match(image_key or "") or not valid_uuid(uuid) or uuid != uuid.lower():
+        raise HTTPException(404, "image not found")
+    run = _run_or_404(run_id)
+    if uuid not in run.get("uuids", []):
+        raise HTTPException(404, "image not found")
+    if runs.running(run_id):                      # live run: jump the queue on the run's own client and token
+        res = runs.fetch_now(run_id, uuid, image_key)
+        if res is None:
+            raise HTTPException(409, "this assessment's image list is still being prepared — try again in a moment")
+        return res
+    opts = run.get("options") or {}
+    base = str(opts.get("aicdb_base_url") or _settings().get("aicdb_base_url") or "").strip().rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        raise HTTPException(400, "set the AICDB base URL (⚙ Settings) to download images")
+    token = token_store.clean(body.aicdb_token) or token_store.load("aicdb") or token_store.load("score")
+    if not token:
+        raise HTTPException(400, "downloading an image needs the AICDB token — paste it in the AICDB token field")
+    if not token_store.plausible(token):
+        raise HTTPException(400, "the AICDB token does not look like a token")
+    with _fetch_lock(run_id, uuid, image_key):    # two clicks on the same image download it once
+        d = store.detail(run_id, uuid) or {}
+        group = [e for sc in (d.get("scopes") or {}).values() for e in sc.get("images") or []
+                 if isinstance(e, dict) and e.get("file_key") == image_key]
+        if not group:
+            raise HTTPException(404, "image not found in this assessment")
+        if group[0].get("download") == "ok" and group[0].get("file"):
+            return {k: group[0].get(k) for k in IMAGE_FIELDS}
+        headers = {"accept": "application/json", "Authorization": f"Bearer {token}"}
+        with httpx.Client(timeout=httpx.Timeout(60, connect=10), follow_redirects=True) as client:
+            res = img.download_one(client, base, headers, store.out_dir(run_id), uuid, group[0],
+                                   _clamp(opts.get("max_image_mb"), 1, 200, 25) * 1048576)
+        if res.get("download_error"):
+            res["download_error"] = str(res["download_error"]).replace(token, "***")
+        with _fetch_lock(run_id, uuid):           # re-read: other clicks may have updated other images meanwhile
+            d = store.detail(run_id, uuid) or d
+            for sc in (d.get("scopes") or {}).values():
+                for e in sc.get("images") or []:
+                    if isinstance(e, dict) and e.get("file_key") == image_key:
+                        e.update(res)
+            store.write_detail(run_id, uuid, d)
+    audit.record(SERVICE_ID, "image-fetch", target=f"run {run_id}", status=res.get("download"),
+                 detail={"uuid": uuid})
+    return {k: res.get(k, group[0].get(k)) for k in IMAGE_FIELDS}
 
 
 @router.delete("/runs/{run_id}")

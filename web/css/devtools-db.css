@@ -1,0 +1,155 @@
+/* 🛠 Dev Tools — 🗄️ Database console (web/js/services/devtools/tools/db*.js) */
+.dbc { container-type: inline-size; container-name: dbc; }
+.dbc [hidden] { display: none !important; }
+.dbc .spacer { flex: 1; }
+.dbc-m0 { margin: 0; }
+.dbc-grid { display: grid; grid-template-columns: minmax(230px, 300px) minmax(0, 1fr); gap: 14px; align-items: start; }
+.dbc-field { display: flex; flex-direction: column; gap: 4px; font-weight: 500; min-width: 0; }
+.dbc-form input[type=text] { width: 100%; }
+.dbc-form .dt-nowrap input { flex: 1; min-width: 0; }
+
+/* left column */
+.dbc-side { padding: 12px; display: flex; flex-direction: column; gap: 10px; position: sticky; top: 16px;
+  max-height: calc(100vh - 32px); overflow: auto; min-width: 0; }
+.dbc-conn-sel { width: 100%; min-width: 0; }
+.dbc-conn-info { word-break: break-all; }
+.dbc-h { margin: 4px 0 0; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.dbc-schema-box input[type=search] { flex: 1; min-width: 0; }
+.dbc-tree { display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+.dbc-tree details > summary { cursor: pointer; padding: 3px 4px; border-radius: 6px; display: flex; flex-wrap: wrap; align-items: center;
+  gap: 4px; list-style: none; }
+.dbc-tree details > summary::-webkit-details-marker { display: none; }
+.dbc-tree details > summary::before { content: "▸"; color: var(--muted); width: 10px; flex: none; }
+.dbc-tree details[open] > summary::before { content: "▾"; }
+.dbc-tree details > summary:hover { background: var(--surface-2); }
+.dbc-tree summary:focus-visible, .dbc-leaf:focus-visible, .dbc-snippet:focus-visible, .dbc-hitem:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.dbc-node { font-weight: 500; overflow-wrap: anywhere; }
+.dbc-meta { margin-left: auto; }
+.dbc-kids { padding-left: 14px; display: flex; flex-direction: column; gap: 2px; }
+.dbc-quick { display: none; flex-basis: 100%; padding-left: 14px; gap: 2px; flex-wrap: wrap; }
+.dbc-table > summary:hover .dbc-quick, .dbc-table > summary:focus-within .dbc-quick, .dbc-table[open] > summary .dbc-quick { display: flex; }
+.dbc-quick .btn.sm { padding: 1px 6px; font-size: 11.5px; }
+.dbc-leaves { display: flex; flex-direction: column; }
+.dbc-leaf { border: 0; background: none; color: inherit; font: inherit; text-align: left; padding: 2px 6px; border-radius: 5px; cursor: pointer;
+  overflow-wrap: anywhere; }
+.dbc-leaf:hover { background: var(--accent-soft); }
+.dbc-sub { margin-top: 2px; }
+.dbc-sub > summary { font-size: 12px; color: var(--muted); }
+.dbc-def { padding: 2px 6px; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+.dbc-more { align-self: flex-start; margin: 4px 0; }
+
+/* header */
+.dbc-main { min-width: 0; gap: 10px; }
+.dbc-head { gap: 10px; align-items: flex-end; }
+.dbc-head label.field { flex-direction: row; align-items: center; gap: 6px; }
+.dbc-db-sel { max-width: 240px; }
+.dbc-badge { display: inline-flex; align-items: center; gap: 8px; font-size: 15px; align-self: center; }
+.dbc-writes { font-weight: 600; }
+.dbc-mode { align-self: center; }
+.dbc.dbc-writing .dbc-editor { box-shadow: 0 0 0 2px var(--err); }
+.dbc-mongo-bar { gap: 8px; }
+
+/* editor: transparent textarea over a highlighted <pre> (same font metrics) */
+.dbc-editor { position: relative; height: 240px; min-height: 120px; resize: vertical; overflow: hidden; border-radius: 8px;
+  background: var(--code-bg); border: 1px solid var(--border); }
+.dbc-hl, .dbc-ta { position: absolute; inset: 0; margin: 0; padding: 10px 12px; font-family: var(--mono); font-size: 13px; line-height: 1.5;
+  white-space: pre; tab-size: 2; letter-spacing: normal; word-spacing: normal; border: 0; box-sizing: border-box; }
+.dbc-hl { color: var(--code-text); overflow: hidden; pointer-events: none; }
+.dbc-ta { width: 100%; height: 100%; resize: none; background: transparent; color: transparent; caret-color: #fff; overflow: auto;
+  outline: none; border-radius: 8px; }
+.dbc-ta::selection { background: rgba(130, 170, 255, .35); color: transparent; }
+.dbc-editor:focus-within { border-color: var(--accent); }
+
+/* mongo form */
+.dbc-mform { padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); gap: 8px; }
+.dbc-mform .row > label.field { min-width: 0; }
+.dbc-mform input[type=text] { min-width: 180px; }
+.dbc-farea { min-height: 0; width: 100%; }
+.dbc-fmsg { color: var(--err); min-height: 0; }
+.dbc-fmsg:empty { display: none; }
+.dbc-num-in { width: 90px; }
+
+/* placeholders */
+.dbc-ph { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 10px; border-radius: 8px; background: var(--surface-2); }
+.dbc-ph-item { display: flex; align-items: center; gap: 6px; }
+.dbc-ph-item .tk-var { color: var(--warn); background: var(--warn-soft); padding: 1px 4px; border-radius: 4px; }
+.dbc-ph-item input { width: 160px; }
+
+.dbc-toolbar { gap: 8px; }
+.dbc-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); white-space: nowrap; }
+
+/* results */
+.dbc-results { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.dbc-results-head { gap: 8px; }
+.dbc-copy { gap: 6px; }
+.dbc-status:empty { display: none; }
+.dbc-err pre { margin: 0; white-space: pre-wrap; font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; }
+.dbc-table-wrap { max-height: 520px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
+.dbc-table th { z-index: 1; }
+.dbc-table td { cursor: copy; max-width: 360px; }
+.dbc-table td:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.dbc-table .dbc-rn { color: var(--muted); text-align: right; width: 1%; cursor: default; user-select: none; }
+.dbc-type { display: block; font-weight: 400; font-size: 11px; color: var(--muted); }
+.dbc-null { color: var(--muted); opacity: .6; font-style: italic; }
+.dbc-num { font-variant-numeric: tabular-nums; }
+.dbc-bool { color: var(--accent); }
+.dbc-json { font-size: 12.5px; line-height: 1.5; max-height: 560px; overflow: auto; padding: 8px 10px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--surface); }
+.dbc-json details > summary { cursor: pointer; }
+.dbc-jkids { padding-left: 18px; border-left: 1px dashed var(--border); margin-left: 4px; }
+.dbc-jleaf { padding-left: 14px; overflow-wrap: anywhere; }
+.dbc-jk { color: var(--accent); }
+.dbc-jv-string { color: var(--ok); }
+.dbc-jv-number { color: var(--warn); }
+.dbc-jv-boolean, .dbc-jv-ext { color: var(--accent); }
+.dbc-jv-null { color: var(--muted); }
+
+/* explain */
+.dbc-plan { display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+.dbc-plan-node { padding: 6px 8px; border-radius: 6px; border-left: 3px solid var(--border); background: var(--surface-2); }
+.dbc-plan-node.worst { border-left-color: var(--err); background: var(--err-soft); }
+.dbc-plan-detail { color: var(--muted); overflow-wrap: anywhere; }
+
+/* history */
+.dbc-history { padding: 10px 12px; }
+.dbc-history > summary { cursor: pointer; }
+.dbc-history-list { display: flex; flex-direction: column; gap: 2px; max-height: 320px; overflow: auto; margin-top: 6px; }
+.dbc-hitem { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; gap: 8px; align-items: center; border: 0; background: none;
+  color: inherit; font: inherit; text-align: left; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+.dbc-hitem:hover { background: var(--surface-2); }
+.dbc-htext { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.dbc-ok { color: var(--ok); font-weight: 700; }
+.dbc-bad { color: var(--err); font-weight: 700; }
+
+/* help */
+.dbc-help { padding: 10px 12px; display: flex; flex-direction: column; gap: 10px; max-height: 520px; overflow: auto; }
+.dbc-help-group h4 { margin: 4px 0 6px; font-size: 13px; }
+.dbc-help-group { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 6px; }
+.dbc-help-group h4 { grid-column: 1 / -1; }
+.dbc-snippet { display: flex; flex-direction: column; gap: 4px; text-align: left; border: 1px solid var(--border); background: var(--surface);
+  color: inherit; font: inherit; border-radius: 8px; padding: 6px 8px; cursor: pointer; min-width: 0; }
+.dbc-snippet:hover { border-color: var(--accent); }
+.dbc-snippet-t { font-weight: 600; font-size: 12.5px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.dbc-snippet-code { margin: 0; max-height: 120px; overflow: hidden; font-family: var(--mono); font-size: 11.5px; line-height: 1.4;
+  white-space: pre; background: var(--code-bg); color: var(--code-text); border-radius: 6px; padding: 6px 8px; }
+.dbc-how { margin: 0; display: grid; grid-template-columns: minmax(120px, 180px) minmax(0, 1fr); gap: 6px 12px; font-size: 13px; }
+.dbc-how dt { font-weight: 600; }
+.dbc-how dd { margin: 0; }
+.dbc-export input[type=text], .dbc-export input[type=number] { width: 100%; }
+
+/* the tool sits next to the app sidebar and the tools list, so react to its own width */
+@container dbc (max-width: 820px) {
+  .dbc-grid { grid-template-columns: minmax(0, 1fr); }
+  .dbc-side { position: static; max-height: 420px; }
+  .dbc-quick { display: flex; }
+}
+@container dbc (max-width: 560px) {
+  .dbc-editor { height: 200px; }
+  .dbc-head label.field { flex-direction: column; align-items: stretch; }
+  .dbc-db-sel { max-width: 100%; }
+  .dbc-ph-item { flex-wrap: wrap; }
+  .dbc-ph-item input { width: 100%; }
+  .dbc-mform input[type=text] { min-width: 0; width: 100%; }
+  .dbc-how { grid-template-columns: minmax(0, 1fr); }
+  .dbc-help-group { grid-template-columns: minmax(0, 1fr); }
+}

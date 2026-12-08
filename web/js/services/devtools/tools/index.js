@@ -17,6 +17,7 @@ export const TOOL_GROUPS = [
   { key: 'csv', icon: '📊', name: 'CSV ⇄ JSON / INSERT', group: 'Pipeline & data', load: () => import('./csv.js') },
   { key: 's3', icon: '🪣', name: 'S3 path', group: 'Pipeline & data', load: () => import('./s3.js') },
   { key: 'cron', icon: '⏰', name: 'Cron helper', group: 'Pipeline & data', load: () => import('./cron.js') },
+  { key: 'db', icon: '🗄️', name: 'Database console', group: 'Pipeline & data', server: true, load: () => import('./db.js') },
   { key: 'env', icon: '🧾', name: '.env converter', group: 'Pipeline & data', load: () => import('./env.js') },
   // formats
   { key: 'yaml', icon: '📐', name: 'YAML ⇄ JSON', group: 'Formats', load: () => import('./yaml.js') },
@@ -35,7 +36,7 @@ export const TOOL_GROUPS = [
   // web & ops
   { key: 'http', icon: '📖', name: 'HTTP reference', group: 'Web & ops', load: () => import('./http.js') },
   { key: 'curl', icon: '🌀', name: 'curl converter', group: 'Web & ops', load: () => import('./curl.js') },
-  { key: 'api', icon: '📡', name: 'API tester', group: 'Web & ops', load: () => import('./api.js') },
+  { key: 'api', icon: '📡', name: 'API tester', group: 'Web & ops', server: true, load: () => import('./api.js') },
   { key: 'docker', icon: '🐳', name: 'Docker / kubectl builder', group: 'Web & ops', load: () => import('./docker.js') },
   { key: 'image', icon: '🖼️', name: 'Image tool', group: 'Web & ops', load: () => import('./image.js') },
 ];

@@ -325,6 +325,8 @@ export async function mount(root, { service }) {
     return {
       urlFor: (im, size) => (im && im.file && im.file_key
         ? `${API}/runs/${encodeURIComponent(runId)}/assessments/${encodeURIComponent(uuid)}/images/${encodeURIComponent(im.file_key)}?size=${size}` : null),
+      fetchNow: (im) => post(`${API}/runs/${encodeURIComponent(runId)}/assessments/${encodeURIComponent(uuid)}/images/${encodeURIComponent(im.file_key)}/fetch`,
+        { aicdb_token: aicdbTok.value() || null }),
       title: `Assessment ${short(uuid)} — images`,
     };
   }

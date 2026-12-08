@@ -33,6 +33,7 @@ export async function mount(container) {
   loadCss('/static/css/devtools.css');
   const built = new Map();  // key -> {el, clear, focus?} (or a Promise while loading)
   const title = h('h2', {});
+  const privacy = h('span', { class: 'muted small dt-private' }, '🔒 runs in your browser');
   const body = h('div', { class: 'card-body' });
   const navButtons = new Map();
   let current = null;
@@ -81,6 +82,7 @@ export async function mount(container) {
       b.setAttribute('aria-current', k === current ? 'page' : 'false');
     }
     title.textContent = `${tool.icon}  ${tool.name}`;
+    privacy.textContent = tool.server ? '🌐 connects through the local server' : '🔒 runs in your browser';
     if (!built.has(current)) {
       clear(body, h('p', { class: 'muted' }, 'Loading…'));
       built.set(current, buildTool(tool).catch((e) => {
@@ -96,7 +98,7 @@ export async function mount(container) {
 
   const card = h('section', { class: 'card dt-main' },
     h('div', { class: 'card-head' }, title, h('span', { class: 'spacer' }),
-      h('span', { class: 'muted small dt-private' }, '🔒 runs in your browser'),
+      privacy,
       h('button', { type: 'button', class: 'btn sm ghost', onclick: async () => (await built.get(current))?.clear() }, 'Clear')),
     body);
   container.append(h('div', { class: 'dt-layout' }, nav, card));

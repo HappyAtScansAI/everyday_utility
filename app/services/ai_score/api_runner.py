@@ -123,6 +123,9 @@ def compact(detail: dict) -> dict:
     return out
 
 
+IMAGE_FIELDS = ("download", "download_error", "file", "thumb", "file_width", "file_height", "width", "height")
+
+
 # ---- running --------------------------------------------------------------------------------------------------
 class Runs:
     """Background runs of this process (one at a time). A run survives page reloads; not a server restart."""
@@ -130,6 +133,14 @@ class Runs:
     def __init__(self):
         self._lock = threading.Lock()
         self._active: dict[str, threading.Event] = {}
+        self._fetchers: dict[str, dict] = {}   # run id -> {uuid: fetch(key)} while the run is live
+
+    def fetch_now(self, run_id: str, uuid: str, key: str) -> dict | None:
+        """Downloads one image of a live run right away (ahead of the queue), in the caller's thread. Returns the
+        image entry's download fields, or None when the run is not live / that image is not known to it yet."""
+        with self._lock:
+            fetch = (self._fetchers.get(run_id) or {}).get(uuid)
+        return fetch(key) if fetch else None
 
     def running(self, run_id: str | None = None) -> bool:
         with self._lock:
@@ -168,6 +179,9 @@ class Runs:
                                   limits=httpx.Limits(max_connections=opts["image_workers"] + opts["concurrency"]),
                                   follow_redirects=True) if opts["load_images"] else None
         out_dir = store.out_dir(run["id"])
+        key_locks: dict = {}                 # (uuid, file_key) -> Lock: one download per image, queued or clicked
+        with self._lock:
+            fetchers = self._fetchers[run["id"]] = {}
 
         def images_for(detail: dict) -> None:
             """tag-analysis -> viewer entries -> queue the downloads (each finished image rewrites the detail)."""
@@ -186,20 +200,30 @@ class Runs:
             for e in entries:
                 by_key.setdefault(e["file_key"], []).append(e)
 
-            def fetch(key: str) -> None:
-                group = by_key[key]
-                if cancel.is_set():
-                    res = {"download": "failed", "download_error": "cancelled"}
-                else:
-                    res = img.download_one(img_client, opts["aicdb_base_url"], aicdb_headers, out_dir, uuid, group[0],
-                                           opts["max_image_mb"] * 1048576)
-                if res.get("download_error"):
-                    res["download_error"] = mask(res["download_error"])
+            def fetch(key: str, clicked: bool = False) -> dict | None:
+                group = by_key.get(key)
+                if not group:
+                    return None
                 with file_lock:
-                    for e in group:
-                        e.update(res)
-                    store.write_detail(run["id"], uuid, detail)
+                    lk = key_locks.setdefault((uuid, key), threading.Lock())
+                with lk:                                  # a click and the queue never download the same image twice
+                    if group[0].get("download") == "ok" or (group[0].get("download") == "failed" and not clicked):
+                        return {k: group[0].get(k) for k in IMAGE_FIELDS}
+                    if cancel.is_set() and not clicked:
+                        res = {"download": "failed", "download_error": "cancelled"}
+                    else:
+                        res = img.download_one(img_client, opts["aicdb_base_url"], aicdb_headers, out_dir, uuid,
+                                               group[0], opts["max_image_mb"] * 1048576)
+                    if res.get("download_error"):
+                        res["download_error"] = mask(res["download_error"])
+                    with file_lock:
+                        for e in group:
+                            e.update(res)
+                        store.write_detail(run["id"], uuid, detail)
+                    return {k: group[0].get(k) for k in IMAGE_FIELDS}
 
+            with self._lock:
+                fetchers[uuid] = lambda key: fetch(key, clicked=True)
             for key in by_key:
                 image_pool.submit(fetch, key)
 
@@ -276,6 +300,8 @@ class Runs:
             if image_pool is not None:
                 image_pool.shutdown(wait=True, cancel_futures=False)   # queued downloads see `cancel` and skip
         finally:
+            with self._lock:
+                self._fetchers.pop(run["id"], None)    # clicks now take the stand-alone path (fresh client)
             if img_client is not None:
                 img_client.close()
             with store.lock:
@@ -289,6 +315,7 @@ class Runs:
                          detail=counts)
             with self._lock:
                 self._active.pop(run["id"], None)
+                self._fetchers.pop(run["id"], None)
 
     def _finish(self, run: dict, detail: dict) -> None:
         store.write_detail(run["id"], detail["uuid"], detail)

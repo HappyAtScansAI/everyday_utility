@@ -13,11 +13,13 @@ from fastapi import APIRouter
 from app.core.registry import Service
 
 from .api_proxy import router as api_router
+from .db import router as db_router
 from .yaml_api import router as yaml_router
 
 router = APIRouter()
 router.include_router(yaml_router)
 router.include_router(api_router)
+router.include_router(db_router)
 
 # key -> (title, icon, subtitle, keywords); keys match the tool keys in the frontend module
 TOOLS: dict[str, tuple[str, str, str, str]] = {
@@ -38,6 +40,8 @@ TOOLS: dict[str, tuple[str, str, str, str]] = {
     "csv": ("CSV ⇄ JSON / INSERT", "📊", "CSV to JSON, Markdown table, INSERT / COPY and back", "csv tsv json markdown table insert copy sql convert"),
     "s3": ("S3 path", "🪣", "s3:// ⇄ https URLs, bucket / key / region", "s3 aws bucket key path url arn object"),
     "cron": ("Cron helper", "⏰", "Explain a cron expression, next run times, build one", "cron crontab schedule expression next run every"),
+    "db": ("Database console", "🗄️", "MongoDB + PostgreSQL: query, schema, explain, export",
+           "database db mongo mongodb postgres postgresql sql query export schema collection table explain"),
     "env": (".env converter", "🧾", ".env ⇄ export ⇄ JSON ⇄ docker -e flags", "env dotenv export variables json docker environment"),
     # formats
     "yaml": ("YAML ⇄ JSON", "📐", "Convert and validate YAML (Helm, k8s)", "yaml yml json convert validate helm kubernetes k8s"),

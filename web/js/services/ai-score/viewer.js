@@ -59,6 +59,8 @@ function countPills(c = {}) {
 
 function fileNote(im) {
   if (im.file) return '';
+  if (im._fetch) return 'downloading this image now…';
+  if (im._fetchError) return `download failed — ${im._fetchError}`;
   if (im.download === 'pending') return 'downloading…';
   if (im.download === 'disabled') return 'image download was off for this run';
   return im.download_error || 'not downloaded';
@@ -182,6 +184,16 @@ export function openViewer(images, index, ctx) {
     const W = Number(im.width) || img?.naturalWidth || 1000;
     const H = Number(im.height) || img?.naturalHeight || 750;
     return [W, H];
+  }
+
+  /** Not downloaded yet (queued, failed, cancelled)? Download it now — ahead of the background queue. */
+  function ensure(im) {
+    if (!im || im.file || im._fetch || im._fetchError || !ctx.fetchNow || im.download === 'disabled' || !im.file_key) return;
+    im._fetch = ctx.fetchNow(im)
+      .then((res) => { Object.assign(im, res || {}); if (!im.file) im._fetchError = im.download_error || 'not downloaded'; })
+      .catch((e) => { im._fetchError = e?.message || String(e); })
+      .finally(() => { im._fetch = null; if (cur() === im) draw(); });
+    if (cur() === im) draw();
   }
 
   function getImg(im) {
@@ -358,6 +370,7 @@ export function openViewer(images, index, ctx) {
     paint(canvas.getContext('2d'), v, { dpr });
     zoomInfo.textContent = `${Math.round(zoom * 100)}%`;
     const im = v.im;
+    if (!ctx.urlFor(im, 'full')) ensure(im);
     const missing = !ctx.urlFor(im, 'full') || v.entry?.failed;
     notice.hidden = !missing;
     notice.textContent = missing ? `Image not shown (${fileNote(im) || 'could not be loaded'}) — overlays drawn on a blank ${v.W}×${v.H} canvas.` : '';
@@ -483,11 +496,13 @@ export function openViewer(images, index, ctx) {
     if (selectedKey && !(im.damages || []).some((d) => d.key === selectedKey)) selectedKey = null;
     renderSide();
     draw();
+    if (order.length > 1) ensure(images[order[(pos + 1) % order.length]]);   // the next one is ready when you get there
   }
 
   function go(delta) {
     if (order.length < 2) return;
     pos = (pos + delta + order.length) % order.length;
+    delete cur()._fetchError;                         // coming back to a failed image retries it
     selectedKey = null; hoverKey = null; zoom = 1; pan = { x: 0, y: 0 };
     render();
   }
