@@ -153,7 +153,7 @@ export async function mount(root, { service }) {
   root.append(form, progress, resultsBox,
     h('div', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Previous runs')), h('div', { class: 'card-body' }, historyBox)));
 
-  const busy = (r) => r.running || r.explain?.state === 'running';
+  const busy = (r) => r.running || ['running', 'waiting'].includes(r.explain?.state);
   function showRun(run) {
     current = run;
     clearTimeout(pollTimer);
@@ -184,8 +184,8 @@ export async function mount(root, { service }) {
       h('div', { class: 'progress', role: 'progressbar', 'aria-valuenow': pct, 'aria-valuemin': 0, 'aria-valuemax': 100 },
         h('div', { style: { width: `${pct}%` } })),
       ex.state !== 'off' && h('div', { class: 'row small' }, h('b', {}, 'Rule explainer'),
-        h('span', { class: `pill ${{ running: 'run', done: 'ok', failed: 'err', lost: 'warn' }[ex.state] || ''}` }, ex.state),
-        h('span', { class: 'muted' }, `${ex.explained}/${c.total} explained`),
+        h('span', { class: `pill ${{ running: 'run', waiting: 'run', done: 'ok', failed: 'err', lost: 'warn' }[ex.state] || ''}` }, ex.state),
+        h('span', { class: 'muted' }, ex.state === 'waiting' ? 'starts after the score API answers (it uses the same car angles)' : `${ex.explained}/${c.total} explained`),
         ex.state === 'lost' && h('span', { class: 'muted' }, '(the server restarted while it ran)')),
       ex.error && h('pre', { class: 'ais-json mono small' }, ex.error))));
     clear(resultsBox, overviewCard(r), summaryTable(r));

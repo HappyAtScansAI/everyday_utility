@@ -105,6 +105,10 @@ def _explain_job(run: dict):
 def _explain_state(run: dict) -> dict:
     """off | running | done | failed | lost (server restarted while it ran) + how many assessments are explained."""
     if not run.get("explain_job_id"):
+        if (run.get("options") or {}).get("explain") and runs.running(run["id"]):
+            return {"state": "waiting", "explained": 0, "error": None}
+        if run.get("explain_error"):
+            return {"state": "failed", "explained": 0, "error": run["explain_error"]}
         return {"state": "off"}
     job = _explain_job(run)
     try:
@@ -232,13 +236,12 @@ def create_run(payload: Any = Body(None)):
     run = {"id": store.new_id(), "created_at": time.time(), "uuids": parsed["uuids"], "options": opts,
            "results": {}, "status": "running"}
     store.save(run)
+    after = (lambda: _start_explain(run, s, opts, aicdb_token)) if opts["explain"] else None
     try:
-        runs.start(run, token, opts, aicdb_token)
+        runs.start(run, token, opts, aicdb_token, after_scores=after)
     except RuntimeError as e:
         store.delete(run["id"])
         raise HTTPException(409, str(e)) from e
-    if opts["explain"]:
-        _start_explain(run, s, opts, aicdb_token)
     audit.record(SERVICE_ID, "run", target=f"run {run['id']}",
                  detail={"count": len(parsed["uuids"]), "base_url": opts["base_url"], "breakdown": opts["breakdown"],
                          "tag_value": opts["tag_value"]})
@@ -250,7 +253,10 @@ def _start_explain(run: dict, s: dict, opts: dict, aicdb_token: str) -> None:
     """The read-only rule explainer (runner.py, platform venv) for the same uuids; the AICDB token goes only into
     the job's environment. Failing to start it never fails the score run (the page shows why)."""
     pdir = commands.platform_dir(s)
+    angles = store.all_angles(run["id"])   # the car angles the score API used, per uuid
     input_path = store.write_input(run["id"], {
+        "angle_rows": {u: a.get("rows") or [] for u, a in angles.items()},
+        "angle_rows_source": {u: a.get("source") for u, a in angles.items()},
         "uuids": run["uuids"], "scopes": opts["tag_value"], "aicdb_base_url": opts["aicdb_base_url"],
         "image_aicdb_base_url": opts["aicdb_base_url"], "concurrency": opts["concurrency"],
         "timeout_s": opts["timeout_s"], "angle_labels_mode": "skip" if s.get("angle_labels_mode") == "skip" else "platform",
@@ -264,8 +270,10 @@ def _start_explain(run: dict, s: dict, opts: dict, aicdb_token: str) -> None:
                                  env={"EU_AICDB_TOKEN": aicdb_token, "PYTHONUNBUFFERED": "1"},
                                  lock_key=EXPLAIN_LOCK, meta={"step": "ai-score-explain", "run": run["id"]})
     except JobConflict as e:
-        run["explain_error"] = str(e)
-        store.save(run)
+        with store.lock:                      # update the saved run (it holds the score answers by now)
+            fresh = store.load(run["id"]) or run
+            fresh["explain_error"] = str(e)
+            store.save(fresh)
         return
     with store.lock:
         fresh = store.load(run["id"]) or run

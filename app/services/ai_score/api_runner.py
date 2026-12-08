@@ -142,15 +142,16 @@ class Runs:
             ev.set()
         return ev is not None
 
-    def start(self, run: dict, token: str, opts: dict, aicdb_token: str = "") -> None:
+    def start(self, run: dict, token: str, opts: dict, aicdb_token: str = "", after_scores=None) -> None:
         with self._lock:
             if self._active:
                 raise RuntimeError("another run is still in progress — wait for it or cancel it")
             ev = self._active[run["id"]] = threading.Event()
-        threading.Thread(target=self._run, args=(run, token, opts, ev, aicdb_token), name=f"ai-score-{run['id']}",
+        threading.Thread(target=self._run, args=(run, token, opts, ev, aicdb_token, after_scores), name=f"ai-score-{run['id']}",
                          daemon=True).start()
 
-    def _run(self, run: dict, token: str, opts: dict, cancel: threading.Event, aicdb_token: str = "") -> None:
+    def _run(self, run: dict, token: str, opts: dict, cancel: threading.Event, aicdb_token: str = "",
+             after_scores=None) -> None:
         params = {"breakdown": "true" if opts["breakdown"] else "false"}
         if opts["tag_value"] != "both":
             params["tag_value"] = opts["tag_value"]
@@ -207,6 +208,24 @@ class Runs:
                               limits=httpx.Limits(max_connections=opts["concurrency"]),
                               follow_redirects=False) as client:
 
+                def fetch_angles(client, uuid: str) -> None:
+                    """The car-angle rows the score API used (its own Mongo): GET <base>/api/car_angle/<uuid>, else
+                    /api/car_angle_fetch/<uuid> (prod assessment_files). Saved for the rule explainer."""
+                    for path, source in (("car_angle", "score API (its car-angle rows)"),
+                                         ("car_angle_fetch", "score API (prod assessment_files)")):
+                        try:
+                            r = client.get(f"{opts['base_url']}/api/{path}/{uuid}", headers=headers)
+                        except httpx.HTTPError:
+                            continue
+                        if r.status_code == 200:
+                            try:
+                                rows = [x for x in (r.json().get("rows") or []) if isinstance(x, dict)]
+                            except ValueError:
+                                rows = []
+                            if rows:
+                                store.write_angles(run["id"], uuid, {"rows": rows, "source": source})
+                                return
+
                 def one(uuid: str) -> None:
                     if cancel.is_set():
                         self._finish(run, {"uuid": uuid, "status": "cancelled", "error": "cancelled"})
@@ -238,11 +257,22 @@ class Runs:
                     if detail.get("error"):
                         detail["error"] = mask(detail["error"])
                     self._finish(run, detail)
+                    if opts.get("explain") and detail.get("status") == "ok" and not cancel.is_set():
+                        fetch_angles(client, uuid)
                     if image_pool is not None and detail.get("status") == "ok" and not cancel.is_set():
                         images_for(detail)
 
                 with ThreadPoolExecutor(max_workers=opts["concurrency"], thread_name_prefix="ai-score-call") as pool:
                     list(pool.map(one, run["uuids"]))
+            # the rule explainer starts once every score answer (and its car angles) is in
+            if after_scores is not None and not cancel.is_set():
+                try:
+                    after_scores()
+                except Exception as e:  # noqa: BLE001 - never breaks the score run
+                    with store.lock:
+                        fresh = store.load(run["id"]) or run
+                        fresh["explain_error"] = mask(f"could not start the rule explainer: {e}")
+                        store.save(fresh)
             if image_pool is not None:
                 image_pool.shutdown(wait=True, cancel_futures=False)   # queued downloads see `cancel` and skip
         finally:

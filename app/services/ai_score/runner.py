@@ -825,8 +825,13 @@ class Explainer:
         pl, store = self.pl, self.m.get("store")
         try:
             rows, source = [], None
+            # rows the score API itself used (GET <score api>/api/car_angle/<uuid>, fetched by the app before this
+            # run started): the explainer then scores with exactly the API's angles
+            given = (self.opts.get("angle_rows") or {}).get(uuid)
+            if given:
+                rows, source = list(given), (self.opts.get("angle_rows_source") or {}).get(uuid) or "score API"
             get_rows = getattr(store, "get_car_angle_rows", None)
-            if get_rows is not None:
+            if not rows and get_rows is not None:
                 rows = list(get_rows(uuid) or [])
                 source = "app mongo cache" if rows else None
             if not rows:

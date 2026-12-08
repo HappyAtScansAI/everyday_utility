@@ -72,6 +72,22 @@ def write_input(run_id: str, data: dict) -> Path:
     return p
 
 
+def write_angles(run_id: str, uuid: str, data: dict) -> None:
+    _write_json(run_dir(run_id) / "angles" / f"{uuid}.json", data)
+
+
+def all_angles(run_id: str) -> dict:
+    """{uuid: {rows, source}} saved by the score phase (car angles the score API used)."""
+    out = {}
+    d = run_dir(run_id) / "angles"
+    for f in d.glob("*.json") if d.is_dir() else []:
+        try:
+            out[f.stem] = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
 def explain_detail(run_id: str, uuid: str) -> dict | None:
     try:
         return json.loads((explain_dir(run_id) / f"{uuid}.json").read_text(encoding="utf-8"))
