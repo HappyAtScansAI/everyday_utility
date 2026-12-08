@@ -23,4 +23,4 @@ if [[ -z "$PYTHON" ]]; then
   exit 1
 fi
 
-exec "$PYTHON" -m uvicorn app.main:app --host "${EU_HOST:-127.0.0.1}" --port "${EU_PORT:-8765}" "$@"
+exec "$PYTHON" -m uvicorn app.main:app --host "${EU_HOST:-127.0.0.1}" --port "${EU_PORT:-8766}" "$@"

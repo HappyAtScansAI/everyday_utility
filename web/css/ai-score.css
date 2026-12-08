@@ -56,8 +56,9 @@ table.data td.ais-errcell { white-space: normal; min-width: 220px; }
 .ais-ep { display: inline-flex; align-items: center; gap: 4px; padding-right: 8px; }
 .ais-would { margin: 0; padding-left: 18px; }
 
-.ais-funnel { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; max-width: 620px; }
-.ais-funnel li { display: grid; grid-template-columns: 190px minmax(0, 1fr) 40px; gap: 8px; align-items: center; font-size: 12.5px; }
+.ais-funnel { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; max-width: 900px; }
+.ais-funnel li { display: grid; grid-template-columns: minmax(150px, 2fr) minmax(60px, 1fr) 40px; gap: 8px; align-items: center; font-size: 12.5px; }
+.ais-funnel .ais-funnel-label { white-space: normal; overflow-wrap: anywhere; text-align: left; height: auto; line-height: 1.35; }
 .ais-funnel .ais-bar-fill { background: var(--accent); }
 .ais-funnel b { text-align: right; }
 
@@ -170,3 +171,11 @@ table.data td.ais-wrap { white-space: normal; }
   .ais-stage { height: 56vh; }
   .ais-vside { max-height: none; }
 }
+
+/* ---------- score API results ---------- */
+.ais-table td { vertical-align: top; }
+.ais-click { cursor: pointer; }
+.ais-click:hover, .ais-click:focus-visible { background: var(--surface-2); }
+.ais-json { max-height: 420px; overflow: auto; padding: 10px; border-radius: 8px; background: var(--code-bg); color: var(--code-text); white-space: pre-wrap; word-break: break-word; }
+.ais-disagree td { background: color-mix(in srgb, var(--warn) 10%, transparent); }
+.ais-funnel .ais-funnel-label .pill { white-space: nowrap; margin-right: 4px; }

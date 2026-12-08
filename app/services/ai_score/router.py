@@ -1,12 +1,8 @@
-"""AI Damage Score Explainer: runs the platform's AI damage scoring path read-only for many assessments (in parallel,
-as one background job) and explains which damage was removed by which rule.
+"""AI damage score tab: calls the platform's POST /api/ai_damage_score/<uuid> for many assessments in parallel and
+shows the answers (scores, conditions, stored or not, comments, every damage with car angle / area / sub_area).
 
-The platform's own POST /api/ai_damage_score writes to the shared MongoDB with bot credentials, so it is never
-called. Instead runner.py (executed by the platform's python) mirrors its internal path step by step with the
-user's AICDB token. Nothing is written to any database; results live in data/ai_score/runs/<id>/.
-
-The token: request body or data/ai_score/token -> job env EU_AICDB_TOKEN only. Never in run files, audit, the
-job's command line or any response (only a masked preview).
+The API does all the work and stores its result in its own MongoDB. The token (request body or the remembered
+one in data/ai_score/token) is held in memory for the run only — never in run files, audit or responses.
 """
 
 from __future__ import annotations
@@ -16,10 +12,8 @@ import io
 import json
 import os
 import re
-import subprocess
 import time
 from pathlib import Path
-
 from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException
@@ -27,16 +21,18 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from app.core import audit, context
-from app.core.jobs import RUNNING, JobConflict
-from app.core.platform import no_window_kwargs
 
-from . import commands, store, token_store
-from .settings import LEGACY_IMAGE_AICDB_BASE_URL
+from app.core.jobs import JobConflict
+
+from . import commands, explain_merge, store, token_store
+from .api_runner import SCOPES, runs, summary
+from .settings import TAG_VALUES
+from .images import make_thumb
 from .uuids import MAX_UUIDS, parse_uuids, valid_uuid
 
 SERVICE_ID = "ai-score"
-LOCK_KEY = f"{SERVICE_ID}:run"
-SCOPE_CHOICES = ("both", "exterior", "interior")
+EXPLAIN_LOCK = f"{SERVICE_ID}:explain"
+TOKEN_KINDS = ("score", "aicdb")
 
 router = APIRouter()
 
@@ -45,223 +41,33 @@ def _settings() -> dict:
     return context.service_settings(SERVICE_ID)
 
 
-def _base_url(s: dict) -> str:
-    return str(s.get("aicdb_base_url") or "").strip().rstrip("/")
-
-
-def _image_base_url(s: dict) -> str:
-    """Empty (the default) -> the AICDB base URL. A stored value equal to the old shipped default (localhost) is
-    treated as not set too: it was never chosen by the user and sent every presign to localhost."""
-    raw = str(s.get("image_aicdb_base_url") or "").strip().rstrip("/")
-    if raw.endswith("/imagesdata"):
-        raw = raw[:-len("/imagesdata")].rstrip("/")
-    if raw == LEGACY_IMAGE_AICDB_BASE_URL:
-        raw = ""
-    return raw or _base_url(s)
-
-
-def _bool(v, default: bool = True) -> bool:
-    if isinstance(v, bool):
-        return v
-    if v is None or v == "":
+def _clamp(v, lo: int, hi: int, default: int) -> int:
+    try:
+        return max(lo, min(int(v), hi))
+    except (TypeError, ValueError):
         return default
-    return str(v).strip().lower() in ("1", "true", "yes", "on")
 
 
-# ---- job output -> results ----------------------------------------------------------------------------------
-def _recovered_status(job_id: str) -> str:
-    for e in audit.recent(20, kind="job", query=job_id):
-        if e.get("action") == "finish" and (e.get("detail") or {}).get("job") == job_id and e.get("status"):
-            return str(e["status"])
-    return "lost"
-
-
-def _job_output(job_id: str) -> tuple[list[str], bool, str]:
-    job = context.jobs.get(job_id)
-    log_path = context.jobs.log_dir / f"{job_id}.log"
-    if job is not None:
-        status = job.status  # first: output read after "done" is complete
-        out = job.output_since(0)
-        if out["start"] == 0 or not log_path.is_file():
-            return out["lines"] + ([out["partial"]] if out["partial"] else []), status != RUNNING, status
-    if log_path.is_file():
-        lines = log_path.read_text(encoding="utf-8", errors="replace").split("\n")
-        if lines and lines[0].startswith("$ "):
-            lines = lines[2:]
-        status = job.status if job is not None else _recovered_status(job_id)
-        return lines, status != RUNNING, status
-    return [], True, _recovered_status(job_id)
-
-
-def parse_output(lines: list[str]) -> dict:
-    results: dict[str, dict] = {}
-    done = fatal = images = None
-    for line in lines:
-        if line.startswith("AI_SCORE_RESULT "):
-            try:
-                r = json.loads(line[len("AI_SCORE_RESULT "):])
-            except ValueError:
-                continue
-            if isinstance(r, dict) and valid_uuid(str(r.get("uuid", ""))):
-                results[r["uuid"]] = r
-        elif line.startswith("AI_SCORE_DONE "):
-            try:
-                done = json.loads(line[len("AI_SCORE_DONE "):])
-            except ValueError:
-                done = {}
-        elif line.startswith("AI_SCORE_IMG_PROGRESS "):
-            try:
-                p = json.loads(line[len("AI_SCORE_IMG_PROGRESS "):])
-            except ValueError:
-                continue
-            if isinstance(p, dict):   # numbers only: nothing else of the line reaches the browser
-                images = {k: p.get(k) for k in ("done", "total", "ok", "failed", "bytes", "kbps")
-                          if isinstance(p.get(k), (int, float)) and not isinstance(p.get(k), bool)}
-        elif line.startswith(("PLATFORM_IMPORT_ERROR ", "AI_SCORE_FATAL ")):
-            fatal = line.strip()[:600]
-    return {"results": results, "done": done, "fatal": fatal, "images": images}
-
-
-def _refresh(run: dict) -> dict:
-    """Merge the job's machine lines into the run; finalize (and persist) once the job is over."""
-    if run.get("finalized"):
-        return run
-    lines, done, status = _job_output(run["job_id"])
-    parsed = parse_output(lines)
-    run["results"] = {**run.get("results", {}), **parsed["results"]}
-    if parsed["fatal"]:
-        run["fatal"] = parsed["fatal"]
-    if parsed["images"]:
-        run["images"] = parsed["images"]
-    if done:
-        for u in run["uuids"]:
-            if u not in run["results"]:
-                run["results"][u] = {"uuid": u, "status": "error", "stage": "job",
-                                     "error": run.get("fatal") or f"no result (job {status})"}
-        run.update(finalized=True, job_status=status, finished_at=time.time())
-        store.save(run)
-        c = _counts(run)
-        audit.record(SERVICE_ID, "finish", target=f"run {run['id']}", status=status,
-                     detail={"count": len(run["uuids"]), "ok": c["ok"], "error": c["error"] + c["timeout"],
-                             "mismatch": c["mismatch"]})
-    return run
-
-
-def _counts(run: dict) -> dict:
-    res = run.get("results", {})
-    c = {"total": len(run["uuids"]), "done": len(res), "ok": 0, "error": 0, "timeout": 0, "mismatch": 0}
-    for r in res.values():
-        st = r.get("status")
-        c["ok" if st == "ok" else "timeout" if st == "timeout" else "error"] += 1
-        c["mismatch"] += bool(r.get("attribution_mismatch"))
-    c["pending"] = c["total"] - c["done"]
-    return c
-
-
-def _rules(run: dict) -> list[dict]:
-    """Rule counts across the run. kind: "removed" (a scoring-code rule removed the damage), "suppressed" (kept, not
-    deducted) or "upstream" (on an AICDB-side list — never entered the scoring code; shown apart)."""
-    agg: dict[str, dict] = {}
-    for r in run.get("results", {}).values():
-        for field, upstream in (("rules", False), ("upstream", True)):
-            for rid, v in (r.get(field) or {}).items():
-                kind = "upstream" if upstream else "suppressed" if rid == "suppressed" else "removed"
-                a = agg.setdefault(rid, {"rule_id": rid, "label": v.get("label") or rid, "kind": kind, "n": 0,
-                                         "assessments": 0})
-                a["n"] += int(v.get("n") or 0)
-                a["assessments"] += 1
-    return sorted(agg.values(), key=lambda a: (-a["n"], a["label"]))
-
-
-def _job_view(run: dict) -> dict:
-    job = context.jobs.get(run["job_id"])
-    if job is not None:
-        return job.to_dict()
-    return {"id": run["job_id"], "status": run.get("job_status") or "lost", "gone": True}
-
-
-def _running(run: dict) -> bool:
-    job = context.jobs.get(run.get("job_id") or "")
-    return job is not None and not job.done
-
-
-def _public(run: dict, *, results: bool = True) -> dict:
-    out = {k: run.get(k) for k in ("id", "created_at", "finished_at", "scopes", "aicdb_base_url", "concurrency",
-                                   "fatal", "job_id", "load_images", "images")}
-    out["count"] = len(run["uuids"])
-    out["job"] = _job_view(run)
-    out["running"] = out["job"].get("status") == RUNNING
-    out["counts"] = _counts(run)
-    if results:
-        res = run.get("results", {})
-        out["results"] = [res.get(u) or {"uuid": u, "status": "pending"} for u in run["uuids"]]
-        out["rules"] = _rules(run)
-    else:
-        out["uuids_preview"] = run["uuids"][:3]
-    return out
-
-
-def _run_or_404(run_id: str) -> dict:
-    run = store.load(run_id)
-    if run is None:
-        raise HTTPException(404, "run not found")
-    return run
-
-
-# ---- status / check / token ---------------------------------------------------------------------------------
-@router.get("/status")
-def status():
-    s = _settings()
-    pdir = commands.platform_dir(s)
+def _opts(s: dict, body: "RunRequest | None" = None) -> dict:
+    tag = (body.tag_value if body and body.tag_value else s.get("tag_value")) or "both"
+    load_images = bool(s.get("load_images", True)) if body is None or body.load_images is None else bool(body.load_images)
+    explain = bool(s.get("explain", True)) if body is None or body.explain is None else bool(body.explain)
     return {
-        "platform_dir": {"path": str(pdir), "exists": pdir.is_dir(),
-                         "looks_right": (pdir / "main.py").is_file() and (pdir / "services" / "pipeline.py").is_file()},
-        "python": commands.python_info(s),
-        "runner": {"path": str(commands.RUNNER), "exists": commands.RUNNER.is_file()},
-        "aicdb_base_url": _base_url(s),
-        "image_aicdb_base_url": _image_base_url(s),
-        "token": token_store.status(),
-        "concurrency": commands.clamp(s.get("concurrency"), 1, 32, 6),
-        "timeout_s": commands.clamp(s.get("timeout_s"), 5, 3600, 180),
-        "angle_labels_mode": s.get("angle_labels_mode"),
-        "load_images": _bool(s.get("load_images")),
-        "image_workers": commands.clamp(s.get("image_workers"), 1, 64, 16),
-        "image_chunks": commands.clamp(s.get("image_chunks"), 1, 16, 4),
-        "max_image_mb": commands.clamp(s.get("max_image_mb"), 1, 200, 25),
-        "max_uuids": MAX_UUIDS,
+        "explain": explain,
+        "load_images": load_images,
+        "aicdb_base_url": str(s.get("aicdb_base_url") or "").strip().rstrip("/"),
+        "image_workers": _clamp(s.get("image_workers"), 1, 64, 16),
+        "max_image_mb": _clamp(s.get("max_image_mb"), 1, 200, 25),
+        "base_url": str(s.get("score_api_base_url") or "").strip().rstrip("/"),
+        "breakdown": bool(s.get("breakdown")) if body is None or body.breakdown is None else bool(body.breakdown),
+        "tag_value": tag if tag in TAG_VALUES else "both",
+        "concurrency": _clamp(s.get("concurrency"), 1, 32, 8),
+        "timeout_s": _clamp(s.get("timeout_s"), 10, 3600, 300),
     }
 
 
-@router.post("/check")
-def check():
-    """Imports the platform modules with the platform python (no .env, no network) — wrong dir / venv show up here."""
-    s = _settings()
-    pdir, py = commands.platform_dir(s), commands.python_path(s)
-    if not pdir.is_dir():
-        return {"ok": False, "output": f"platform folder not found: {pdir}"}
-    if not commands.python_info(s)["found"]:
-        return {"ok": False, "output": f"python not found: {py}"}
-    env = {k: v for k, v in os.environ.items() if k != "EU_AICDB_TOKEN"}
-    env["PYTHONIOENCODING"] = "utf-8"
-    try:
-        r = subprocess.run([str(py), "-c", commands.PROBE], cwd=str(pdir), env=env, stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, errors="replace", timeout=90, **no_window_kwargs())
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "output": "the import probe timed out (90 s)"}
-    except OSError as e:
-        return {"ok": False, "output": f"could not start python: {e}"}
-    text = (r.stdout + ("\n" + r.stderr if r.stderr.strip() else "")).strip()
-    tail = "\n".join(text.splitlines()[-12:])
-    return {"ok": r.returncode == 0 and "ok:" in r.stdout, "output": tail or f"exit {r.returncode}"}
-
-
-class TokenBody(BaseModel):
-    token: str = ""
-
-
 def _validated(model: type[BaseModel], payload: Any) -> BaseModel:
-    """Validate a body that may carry the token WITHOUT FastAPI's automatic 422: its error details echo the request
-    body ("input"), token included. Errors here name only the field and the problem."""
+    """Validate a body that may carry the token WITHOUT FastAPI's automatic 422 (its details echo the body)."""
     if payload is None:
         payload = {}
     if not isinstance(payload, dict):
@@ -274,33 +80,105 @@ def _validated(model: type[BaseModel], payload: Any) -> BaseModel:
         raise HTTPException(400, f"invalid request — {msgs}"[:400]) from None
 
 
+def _public(run: dict, *, results: bool = True) -> dict:
+    out = {k: run.get(k) for k in ("id", "created_at", "finished_at", "elapsed_s", "uuids", "options")}
+    out["running"] = runs.running(run["id"])
+    out["status"] = "running" if out["running"] else (run.get("status") or "interrupted")
+    out["counts"] = summary(run)
+    out["explain"] = _explain_state(run)
+    if results:
+        out["results"] = run.get("results") or {}
+        exp = {}
+        for u in run.get("uuids", []):
+            sm = explain_merge.summary(store.explain_detail(run["id"], u))
+            if sm:
+                exp[u] = sm
+        out["explain_results"] = exp
+    return out
+
+
+def _explain_job(run: dict):
+    jid = run.get("explain_job_id")
+    return context.jobs.get(jid) if jid else None
+
+
+def _explain_state(run: dict) -> dict:
+    """off | running | done | failed | lost (server restarted while it ran) + how many assessments are explained."""
+    if not run.get("explain_job_id"):
+        return {"state": "off"}
+    job = _explain_job(run)
+    try:
+        n = len(list(store.explain_dir(run["id"]).glob("*.json")))
+    except (OSError, KeyError):
+        n = 0
+    if job is None:
+        state = "done" if n >= len(run.get("uuids", [])) else "lost"
+    else:
+        state = {"running": "running", "succeeded": "done"}.get(job.status, "failed")
+    return {"state": state, "explained": n, "job_id": run.get("explain_job_id"),
+            "error": None if job is None or job.status in ("running", "succeeded") else _job_tail(job)}
+
+
+def _job_tail(job) -> str:
+    out = job.output_since(0)
+    lines = [ln for ln in out.get("lines", []) if ln.strip()][-4:]
+    return "\n".join(lines)[-600:]
+
+
+def _run_or_404(run_id: str) -> dict:
+    run = store.load(run_id)
+    if run is None:
+        raise HTTPException(404, "no such run")
+    return run
+
+
+# ---- status + token -------------------------------------------------------------------------------------------
+@router.get("/status")
+def status():
+    s = _settings()
+    return {**_opts(s), "tokens": {k: token_store.status(k) for k in TOKEN_KINDS}, "running": runs.running(),
+            "max_uuids": MAX_UUIDS, "platform_dir": str(commands.platform_dir(s)),
+            "platform_dir_ok": commands.platform_dir(s).is_dir(), "platform_python": commands.python_info(s)}
+
+
+class TokenBody(BaseModel):
+    token: str = ""
+
+
+def _kind(kind: str) -> str:
+    if kind not in TOKEN_KINDS:
+        raise HTTPException(400, "kind must be score or aicdb")
+    return kind
+
+
 @router.get("/token")
-def token_status():
-    return token_store.status()
+def token_status(kind: str = "score"):
+    return token_store.status(_kind(kind))
 
 
 @router.post("/token")
-def token_save(payload: Any = Body(None)):
+def token_save(payload: Any = Body(None), kind: str = "score"):
+    kind = _kind(kind)
     body = _validated(TokenBody, payload)
     if len(body.token) > token_store.MAX_LEN + 16:
         raise HTTPException(400, "that does not look like a token (too long)")
     try:
-        token_store.save(body.token)
+        token_store.save(body.token, kind)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
-    audit.record(SERVICE_ID, "token-save", target="AICDB token (remembered on this computer)")
-    return token_store.status()
+    audit.record(SERVICE_ID, "token-save", target=f"{kind} token (remembered on this computer)")
+    return token_store.status(kind)
 
 
 @router.delete("/token")
-def token_forget():
-    existed = token_store.forget()
-    if existed:
-        audit.record(SERVICE_ID, "token-forget", target="AICDB token")
-    return token_store.status()
+def token_forget(kind: str = "score"):
+    kind = _kind(kind)
+    if token_store.forget(kind):
+        audit.record(SERVICE_ID, "token-forget", target=f"{kind} token")
+    return token_store.status(kind)
 
 
-# ---- runs ---------------------------------------------------------------------------------------------------
+# ---- runs -----------------------------------------------------------------------------------------------------
 class UuidText(BaseModel):
     text: str = Field("", max_length=400_000)
 
@@ -310,93 +188,109 @@ def uuids_check(req: UuidText):
     return parse_uuids(req.text)
 
 
-class RunRequest(BaseModel):  # no length limits here: they are checked in the handler, never echoing the body
+class RunRequest(BaseModel):  # lengths are checked in the handler, never echoing the body
     uuids: str = ""
-    token: str | None = None
-    scopes: str = "both"
-    load_images: bool | None = None   # None = the setting
+    token: str | None = None          # score API token
+    aicdb_token: str | None = None    # AICDB token (images + explainer); empty = the remembered one, else the score token
+    explain: bool | None = None
+    breakdown: bool | None = None     # None = the setting
+    tag_value: str | None = None
+    load_images: bool | None = None
 
 
 @router.post("/runs")
 def create_run(payload: Any = Body(None)):
-    req = _validated(RunRequest, payload)
-    if len(req.uuids) > 400_000:
-        raise HTTPException(400, "the uuid text is too long (400 000 characters at most)")
-    if req.token is not None and len(req.token) > token_store.MAX_LEN + 16:
-        raise HTTPException(400, "that does not look like a token (too long)")
-    s = _settings()
-    if req.scopes not in SCOPE_CHOICES:
-        raise HTTPException(400, f"scopes must be one of {', '.join(SCOPE_CHOICES)}")
-    parsed = parse_uuids(req.uuids)
+    body = _validated(RunRequest, payload)
+    if len(body.uuids) > 400_000:
+        raise HTTPException(400, "too much text in the uuid box")
+    parsed = parse_uuids(body.uuids)
     if not parsed["uuids"]:
-        extra = f" (rejected: {', '.join(parsed['rejected'][:5])})" if parsed["rejected"] else ""
-        raise HTTPException(400, f"no valid assessment uuids found{extra}")
-    if parsed["too_many"]:
-        raise HTTPException(400, f"too many uuids ({len(parsed['uuids'])}); at most {MAX_UUIDS} per run")
-    token = token_store.clean(req.token) or token_store.load()
+        raise HTTPException(400, "no valid assessment uuids found")
+    token = token_store.clean(body.token) or token_store.load("score")
     if not token:
-        raise HTTPException(400, "an AICDB token is required — paste it in the Token field")
+        raise HTTPException(400, "the score API needs a token — paste it in the Score API token field")
     if not token_store.plausible(token):
-        raise HTTPException(400, "that does not look like a token")
-    base = _base_url(s)
-    if not base.startswith(("http://", "https://")):
-        raise HTTPException(400, "the AICDB base URL must start with http:// or https://")
-    load_images = _bool(s.get("load_images")) if req.load_images is None else bool(req.load_images)
-    image_base = _image_base_url(s)
-    if load_images and not image_base.startswith(("http://", "https://")):
-        raise HTTPException(400, "the image presign AICDB base URL must start with http:// or https://")
-    pdir = commands.platform_dir(s)
-    if not pdir.is_dir():
-        raise HTTPException(400, f"platform folder not found: {pdir} — set it in ⚙ Settings")
-    if not commands.python_info(s)["found"]:
-        raise HTTPException(400, f"platform python not found: {commands.python_path(s)} — check ⚙ Settings")
-    for j in context.jobs.list():
-        if j.lock_key == LOCK_KEY and not j.done:
-            raise HTTPException(409, f"an explain run is already running (job {j.id}) — wait or cancel it")
+        raise HTTPException(400, "the score API token does not look like a token")
+    aicdb_token = token_store.clean(body.aicdb_token) or token_store.load("aicdb") or token
+    if not token_store.plausible(aicdb_token):
+        raise HTTPException(400, "the AICDB token does not look like a token")
+    s = _settings()
+    opts = _opts(s, body)
+    if not opts["base_url"].startswith(("http://", "https://")):
+        raise HTTPException(400, "set the Score API base URL first (e.g. http://localhost:8001/au)")
+    if opts["load_images"] and not opts["aicdb_base_url"].startswith(("http://", "https://")):
+        raise HTTPException(400, "set the AICDB base URL for images (⚙ Settings) or untick Load images")
+    if runs.running():
+        raise HTTPException(409, "another run is still in progress — wait for it or cancel it")
+    if opts["explain"]:
+        if not opts["aicdb_base_url"].startswith(("http://", "https://")):
+            raise HTTPException(400, "the rule explainer needs the AICDB base URL (⚙ Settings) — or untick Explain rules")
+        if not commands.platform_dir(s).is_dir() or not commands.python_info(s)["found"]:
+            raise HTTPException(400, "the rule explainer needs the platform server folder and its python (⚙ Settings → "
+                                     "Explain) — or untick Explain rules")
 
-    uuids = parsed["uuids"]
-    concurrency = commands.clamp(s.get("concurrency"), 1, 32, 6)
-    run_id = store.new_id()
-    input_path = store.write_input(run_id, {
-        "uuids": uuids, "scopes": req.scopes, "aicdb_base_url": base, "image_aicdb_base_url": image_base,
-        "concurrency": concurrency,
-        "timeout_s": commands.clamp(s.get("timeout_s"), 5, 3600, 180),
-        "angle_labels_mode": "skip" if s.get("angle_labels_mode") == "skip" else "platform",
-        "platform_dir": str(pdir.resolve()),
-        "load_images": load_images, "image_workers": commands.clamp(s.get("image_workers"), 1, 64, 16),
-        "image_chunks": commands.clamp(s.get("image_chunks"), 1, 16, 4),
-        "max_image_mb": commands.clamp(s.get("max_image_mb"), 1, 200, 25),
-        "image_timeout_s": commands.clamp(s.get("image_timeout_s"), 30, 7200, 900),
-        "images_wait_s": commands.clamp(s.get("images_wait_s"), 60, 86400, 3600),
-    })
-    out = store.out_dir(run_id)
-    out.mkdir(parents=True, exist_ok=True)
-    cmd = commands.run(s, input_path, out, len(uuids))
-    try:
-        job = context.jobs.start(cmd.title, cmd.script, display=cmd.display,
-                                 env={"EU_AICDB_TOKEN": token, "PYTHONUNBUFFERED": "1"},
-                                 lock_key=LOCK_KEY, meta={"step": SERVICE_ID, "run": run_id})
-    except JobConflict as e:
-        store.delete(run_id)
-        raise HTTPException(409, str(e)) from e
-    run = {"id": run_id, "created_at": time.time(), "uuids": uuids, "scopes": req.scopes, "aicdb_base_url": base,
-           "concurrency": concurrency, "job_id": job.id, "results": {}, "finalized": False, "load_images": load_images}
+    run = {"id": store.new_id(), "created_at": time.time(), "uuids": parsed["uuids"], "options": opts,
+           "results": {}, "status": "running"}
     store.save(run)
-    store.prune(_running)
-    audit.record(SERVICE_ID, "run", target=f"run {run_id}", detail={"count": len(uuids), "scopes": req.scopes})
-    return _public(run)
+    try:
+        runs.start(run, token, opts, aicdb_token)
+    except RuntimeError as e:
+        store.delete(run["id"])
+        raise HTTPException(409, str(e)) from e
+    if opts["explain"]:
+        _start_explain(run, s, opts, aicdb_token)
+    audit.record(SERVICE_ID, "run", target=f"run {run['id']}",
+                 detail={"count": len(parsed["uuids"]), "base_url": opts["base_url"], "breakdown": opts["breakdown"],
+                         "tag_value": opts["tag_value"]})
+    store.prune(lambda r: runs.running(r["id"]))
+    return {**_public(run), "rejected": parsed["rejected"], "duplicates": parsed["duplicates"]}
+
+
+def _start_explain(run: dict, s: dict, opts: dict, aicdb_token: str) -> None:
+    """The read-only rule explainer (runner.py, platform venv) for the same uuids; the AICDB token goes only into
+    the job's environment. Failing to start it never fails the score run (the page shows why)."""
+    pdir = commands.platform_dir(s)
+    input_path = store.write_input(run["id"], {
+        "uuids": run["uuids"], "scopes": opts["tag_value"], "aicdb_base_url": opts["aicdb_base_url"],
+        "image_aicdb_base_url": opts["aicdb_base_url"], "concurrency": opts["concurrency"],
+        "timeout_s": opts["timeout_s"], "angle_labels_mode": "skip" if s.get("angle_labels_mode") == "skip" else "platform",
+        "platform_dir": str(pdir.resolve()), "load_images": False,
+    })
+    out = store.explain_dir(run["id"])
+    out.mkdir(parents=True, exist_ok=True)
+    cmd = commands.run(s, input_path, out, len(run["uuids"]))
+    try:
+        job = context.jobs.start(cmd.title, cmd.script, display=cmd.display, cwd=str(pdir),
+                                 env={"EU_AICDB_TOKEN": aicdb_token, "PYTHONUNBUFFERED": "1"},
+                                 lock_key=EXPLAIN_LOCK, meta={"step": "ai-score-explain", "run": run["id"]})
+    except JobConflict as e:
+        run["explain_error"] = str(e)
+        store.save(run)
+        return
+    with store.lock:
+        fresh = store.load(run["id"]) or run
+        fresh["explain_job_id"] = job.id
+        store.save(fresh)
+        run["explain_job_id"] = job.id
 
 
 @router.get("/runs")
 def list_runs():
-    with store.lock:
-        return [_public(_refresh(r), results=False) for r in store.all_runs()]
+    return [_public(r, results=False) for r in store.all_runs()]
 
 
 @router.get("/runs/{run_id}")
 def get_run(run_id: str):
-    with store.lock:
-        return _public(_refresh(_run_or_404(run_id)))
+    return _public(_run_or_404(run_id))
+
+
+@router.post("/runs/{run_id}/cancel")
+def cancel_run(run_id: str):
+    run = _run_or_404(run_id)
+    job = _explain_job(run)
+    if job is not None and job.status == "running":
+        context.jobs.cancel(job.id)
+    return {"cancelled": runs.cancel(run_id)}
 
 
 @router.get("/runs/{run_id}/assessments/{uuid}")
@@ -407,12 +301,11 @@ def get_assessment(run_id: str, uuid: str):
         raise HTTPException(404, "that assessment is not in this run")
     data = store.detail(run_id, uuid)
     if data is None:
-        with store.lock:
-            res = _refresh(run).get("results", {}).get(uuid)
-        if res is None:
-            raise HTTPException(404, "no result yet for this assessment")
-        return res
-    return data
+        raise HTTPException(404, "no answer yet for this assessment")
+    st = _explain_state(run)["state"]
+    ex = store.explain_detail(run_id, uuid)
+    state = "off" if st == "off" else ("done" if ex else ("running" if st == "running" else "missing"))
+    return explain_merge.merge(data, ex, state)
 
 
 # ---- downloaded images ----------------------------------------------------------------------------------------
@@ -420,11 +313,10 @@ IMAGE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 IMAGE_TYPES = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp"}
 IMAGE_HEADERS = {"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=3600",
                  "Content-Security-Policy": "default-src 'none'; sandbox"}
-THUMB_PX = 360
 
 
 def _image_dir(run_id: str, uuid: str) -> Path:
-    """runs/<run>/out/images/<uuid>/ — validated ids; the folder must really be there (no symlink on the way)."""
+    """runs/<run>/out/images/<uuid>/ — validated ids; no symlink on the way."""
     if not store.RUN_ID_RE.match(run_id or "") or not valid_uuid(uuid) or uuid != uuid.lower():
         raise HTTPException(404, "image not found")
     run = store.load(run_id)
@@ -440,36 +332,12 @@ def _image_dir(run_id: str, uuid: str) -> Path:
     return d
 
 
-def _inside(path: Path, folder: Path) -> bool:
+def _regular(path: Path, folder: Path) -> bool:
     try:
         real = Path(os.path.realpath(path))
-        return real.parent == Path(os.path.realpath(folder)) and real.is_file()
+        return (path.is_file() and not path.is_symlink() and real.parent == Path(os.path.realpath(folder))
+                and real.is_file())
     except OSError:
-        return False
-
-
-def _regular(path: Path, folder: Path) -> bool:
-    return path.is_file() and not path.is_symlink() and _inside(path, folder)
-
-
-def _make_thumb(src: Path, dest: Path) -> bool:
-    """Lazily, with Pillow from the APP env when importable; cached next to the image."""
-    try:
-        from PIL import Image
-    except ImportError:
-        return False
-    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.part")
-    try:
-        with Image.open(src) as im:
-            if im.size[0] * im.size[1] > 120_000_000:   # decompression-bomb guard
-                return False
-            im.draft("RGB", (THUMB_PX, THUMB_PX))
-            im.thumbnail((THUMB_PX, THUMB_PX))
-            im.convert("RGB").save(tmp, "JPEG", quality=82)
-        os.replace(tmp, dest)
-        return True
-    except Exception:  # noqa: BLE001 - a broken image simply has no thumbnail
-        tmp.unlink(missing_ok=True)
         return False
 
 
@@ -483,10 +351,8 @@ def get_image(run_id: str, uuid: str, image_key: str, size: str = "full"):
     full = next((d / f"{image_key}.{ext}" for ext in IMAGE_TYPES if _regular(d / f"{image_key}.{ext}", d)), None)
     if size == "thumb":
         thumb = d / f"{image_key}.thumb.jpg"
-        if thumb.is_symlink():
-            raise HTTPException(404, "image not found")
-        if not thumb.is_file() and full is not None:
-            _make_thumb(full, thumb)
+        if not thumb.is_symlink() and not thumb.is_file() and full is not None:
+            make_thumb(full, thumb)
         if _regular(thumb, d):
             return FileResponse(thumb, media_type="image/jpeg", headers=dict(IMAGE_HEADERS))
     if full is None:
@@ -497,61 +363,55 @@ def get_image(run_id: str, uuid: str, image_key: str, size: str = "full"):
 @router.delete("/runs/{run_id}")
 def delete_run(run_id: str):
     run = _run_or_404(run_id)
-    if _running(run):
+    job = _explain_job(run)
+    if runs.running(run_id) or (job is not None and job.status == "running"):
         raise HTTPException(409, "this run is still running — cancel it first")
     store.delete(run_id)
     audit.record(SERVICE_ID, "delete", target=f"run {run_id}", detail={"count": len(run["uuids"])})
     return {"deleted": run_id}
 
 
-# ---- export -------------------------------------------------------------------------------------------------
-EXPORT_COLUMNS = ("uuid", "scope", "image_name", "prediction_id", "damage_type", "part", "area", "sub_area", "bbox",
-                  "status", "removed_by", "rule_id", "rule", "detail", "note", "severity", "deduction",
-                  "broken_fp_p", "score", "condition", "error", "angle_label", "angle_source", "image_file")
+# ---- export ---------------------------------------------------------------------------------------------------
+EXPORT_COLUMNS = ("uuid", "status", "error", "scope", "score", "condition", "persisted", "complete",
+                  "labeler_override_enabled", "comment", "image_name", "damage_type", "severity", "part_name",
+                  "car_angle", "area", "sub_area", "bounding_box", "deduction", "suppressed")
 
 
 def export_rows(run: dict) -> list[list]:
     rows: list[list] = []
     for u in run["uuids"]:
-        full = store.detail(run["id"], u)
-        if not full or full.get("status") != "ok":
-            err = (full or run.get("results", {}).get(u) or {}).get("error") or "no result"
-            rows.append([u, "", "", "", "", "", "", "", "", "error", "", "", "", "", "", "", "", "", "", "", err,
-                         "", "", ""])
+        d = store.detail(run["id"], u) or {}
+        if d.get("status") != "ok":
+            rows.append([u, d.get("status") or "pending", d.get("error") or ""] + [""] * (len(EXPORT_COLUMNS) - 3))
             continue
-        for scope, s in (full.get("scopes") or {}).items():
-            images = {im.get("image_id"): im for im in s.get("images") or [] if isinstance(im, dict)}
-            for d in s.get("damages") or []:
-                im = images.get(d.get("image_id")) or {}
-                rows.append([u, scope, d.get("image_name"), d.get("prediction_id"), d.get("damage_type"),
-                             d.get("car_part") or d.get("part") or "", d.get("area"), d.get("sub_area"),
-                             json.dumps(d.get("bbox")) if d.get("bbox") else "", d.get("status"),
-                             d.get("step_label") or "", d.get("rule_id") or "", d.get("rule") or "",
-                             d.get("detail") or "", d.get("note") or "", d.get("severity") or "",
-                             "" if d.get("deduction") is None else d.get("deduction"),
-                             "" if d.get("broken_fp_p") is None else d.get("broken_fp_p"),
-                             s.get("score"), s.get("condition"), "", im.get("angle_label") or "",
-                             im.get("angle_source") or "", im.get("file") or ""])
+        body = d.get("response") or {}
+        head = [u, "ok", "", ]
+        for s, sc in (d.get("scopes") or {}).items():
+            comment = (body.get("additional_comments") or {}).get(s) if isinstance(body.get("additional_comments"), dict) else ""
+            base = head + [s, sc.get("score"), sc.get("condition"), body.get("persisted"), body.get("complete"),
+                           body.get("labeler_override_enabled"), comment or ""]
+            if not sc.get("damages"):
+                rows.append(base + [""] * 10)
+            for x in sc.get("damages") or []:
+                rows.append(base + [x.get("image_name"), x.get("damage_type"), x.get("severity"), x.get("part_name"),
+                                    x.get("car_angle"), x.get("area"), x.get("sub_area"),
+                                    json.dumps(x.get("bounding_box")) if x.get("bounding_box") else "",
+                                    x.get("deduction"), x.get("suppressed")])
     return rows
-
-
-def to_csv(run: dict) -> str:
-    buf = io.StringIO()
-    w = csv.writer(buf, lineterminator="\n")
-    w.writerow(EXPORT_COLUMNS)
-    w.writerows([["" if v is None else v for v in r] for r in export_rows(run)])
-    return buf.getvalue()
 
 
 @router.get("/runs/{run_id}/export")
 def export_run(run_id: str, format: str = "csv"):
-    with store.lock:
-        run = _refresh(_run_or_404(run_id))
+    run = _run_or_404(run_id)
     if format == "csv":
-        body, media = to_csv(run), "text/csv"
+        buf = io.StringIO()
+        w = csv.writer(buf, lineterminator="\n")
+        w.writerow(EXPORT_COLUMNS)
+        w.writerows([["" if v is None else v for v in r] for r in export_rows(run)])
+        body, media = buf.getvalue(), "text/csv"
     elif format == "json":
-        body = json.dumps({"run": _public(run), "assessments": [store.detail(run_id, u) or run["results"].get(u)
-                                                                for u in run["uuids"]]},
+        body = json.dumps({"run": _public(run, results=False),
+                           "assessments": [store.detail(run_id, u) for u in run["uuids"]]},
                           ensure_ascii=False, indent=1, default=str)
         media = "application/json"
     else:
@@ -560,7 +420,7 @@ def export_run(run_id: str, format: str = "csv"):
         "Content-Disposition": f'attachment; filename="ai-score-{run_id}.{format}"'})
 
 
-# ---- global search ------------------------------------------------------------------------------------------
+# ---- global search (Ctrl+K) -----------------------------------------------------------------------------------
 def search(query: str, limit: int = 20) -> list[dict]:
     q = (query or "").strip().lower()
     if len(q) < 4:
@@ -573,10 +433,12 @@ def search(query: str, limit: int = 20) -> list[dict]:
                 continue
             r = (run.get("results") or {}).get(u) or {}
             ext = r.get("exterior") or {}
-            bits = [f"exterior {ext.get('score')}" if ext.get("score") is not None else "",
-                    r.get("status") or "pending"]
-            out.append({"title": u, "subtitle": f"AI score explain · {date} · " + " · ".join(b for b in bits if b),
+            bits = [f"exterior {ext.get('score')}" if ext.get("score") is not None else "", r.get("status") or "pending"]
+            out.append({"title": u, "subtitle": f"AI damage score · {date} · " + " · ".join(b for b in bits if b),
                         "icon": "🧮", "ref": f"run:{run['id']}:{u}"})
             if len(out) >= limit:
                 return out
     return out
+
+
+__all__ = ["router", "search", "SERVICE_ID", "SCOPES"]

@@ -279,3 +279,8 @@ input[type=search] { width: 100%; padding: 7px 10px; border: 1px solid var(--bor
   .lib-side { position: static; max-height: none; }
   .lib-col-tags, .lib-col-coll { display: none; }
 }
+
+/* ---------- resizable side panel ---------- */
+.drawer { position: relative; max-width: 100vw; }
+.drawer-grip { position: absolute; left: 0; top: 0; bottom: 0; width: 7px; cursor: ew-resize; z-index: 2; touch-action: none; }
+.drawer-grip:hover, .drawer-grip:focus-visible { background: color-mix(in srgb, var(--accent) 35%, transparent); outline: none; }

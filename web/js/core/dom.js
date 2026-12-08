@@ -62,16 +62,51 @@ export function modal(title, build, { drawer = false } = {}) {
     const close = (value) => { overlay.remove(); document.removeEventListener('keydown', onKey); resolve(value); };
     const onKey = (e) => { if (e.key === 'Escape') close(undefined); };
     const body = h('div', { class: 'card-body' });
+    const head = h('div', { class: 'card-head' }, h('h2', {}, title), h('span', { class: 'spacer' }));
     const box = h('div', { class: `card ${drawer ? 'drawer' : 'modal'}`, role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
-      h('div', { class: 'card-head' }, h('h2', {}, title), h('span', { class: 'spacer' }),
-        h('button', { class: 'btn ghost sm', onclick: () => close(undefined), 'aria-label': 'Close' }, '✕')),
-      body);
+      head, body);
+    if (drawer) resizableDrawer(box, head);
+    head.append(h('button', { class: 'btn ghost sm', onclick: () => close(undefined), 'aria-label': 'Close' }, '✕'));
     const overlay = h('div', { class: `overlay ${drawer ? 'drawer-overlay' : ''}`, onmousedown: (e) => { if (e.target === overlay) close(undefined); } }, box);
     append(body, [build(close)]);
     document.body.append(overlay);
     document.addEventListener('keydown', onKey);
     box.querySelector('input, select, textarea, .btn.primary')?.focus();
   });
+}
+
+/** Side panels: drag the left edge to resize, ⤢ toggles full width; the chosen width is remembered. */
+const DRAWER_KEY = 'eu.drawer.width';
+function resizableDrawer(box, head) {
+  const apply = (w) => { box.style.width = w === 'full' ? '100vw' : `${Math.max(360, Math.min(w, window.innerWidth))}px`; };
+  let width = store.get(DRAWER_KEY, null);
+  if (width) apply(width);
+  const toggle = h('button', { class: 'btn ghost sm', type: 'button', title: 'Full width / normal width',
+    'aria-label': 'Toggle full width', onclick: () => {
+      width = width === 'full' ? null : 'full';
+      if (width) apply(width); else box.style.width = '';
+      store.set(DRAWER_KEY, width);
+      toggle.textContent = width === 'full' ? '⤡' : '⤢';
+    } }, width === 'full' ? '⤡' : '⤢');
+  head.append(toggle);
+  const grip = h('div', { class: 'drawer-grip', role: 'separator', 'aria-orientation': 'vertical', 'aria-label': 'Resize panel',
+    title: 'Drag to resize', tabindex: 0 });
+  grip.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    grip.setPointerCapture(e.pointerId);
+    const move = (ev) => { width = Math.round(window.innerWidth - ev.clientX); apply(width); };
+    const up = () => { grip.removeEventListener('pointermove', move); grip.removeEventListener('pointerup', up);
+      store.set(DRAWER_KEY, width); toggle.textContent = '⤢'; };
+    grip.addEventListener('pointermove', move);
+    grip.addEventListener('pointerup', up);
+  });
+  grip.addEventListener('keydown', (e) => {           // keyboard: ← wider, → narrower
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    const cur = box.getBoundingClientRect().width;
+    width = Math.round(cur + (e.key === 'ArrowLeft' ? 80 : -80));
+    apply(width); store.set(DRAWER_KEY, width); toggle.textContent = '⤢';
+  });
+  box.prepend(grip);
 }
 
 export function confirmDialog(title, message, { okLabel = 'Run', danger = false } = {}) {

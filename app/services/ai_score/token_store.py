@@ -1,5 +1,7 @@
-"""The AICDB token, only when the user ticks "Remember on this computer": data/ai_score/token (owner-only, in the
-git-ignored data folder). Never logged, never audited, never returned — only a masked preview."""
+"""Remembered tokens, only when the user ticks "Remember on this computer" — one per kind:
+  score -> data/ai_score/token        (Authorization for the score API)
+  aicdb -> data/ai_score/aicdb_token  (AICDB: images + the rule explainer)
+Owner-only files in the git-ignored data folder. Never logged, never audited, never returned — only a masked preview."""
 
 from __future__ import annotations
 
@@ -31,27 +33,30 @@ def preview(token: str) -> str:
     return f"{token[:4]}…{token[-4:]}" if len(token) >= 12 else "••••"
 
 
-def path() -> Path:
-    return config.DATA_DIR / "ai_score" / "token"
+KINDS = {"score": "token", "aicdb": "aicdb_token"}
 
 
-def load() -> str:
+def path(kind: str = "score") -> Path:
+    return config.DATA_DIR / "ai_score" / KINDS[kind]
+
+
+def load(kind: str = "score") -> str:
     try:
-        return clean(path().read_text(encoding="utf-8"))
+        return clean(path(kind).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError):
         return ""
 
 
-def save(token: str) -> str:
+def save(token: str, kind: str = "score") -> str:
     token = clean(token)
     if not token:
         raise ValueError("empty token")
     if not plausible(token):
         raise ValueError("that does not look like a token")
-    p = path()
+    p = path(kind)
     p.parent.mkdir(parents=True, exist_ok=True)
     chmod_private(p.parent, 0o700)
-    tmp = p.with_name(".token.tmp")
+    tmp = p.with_name(f".{p.name}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_BINARY, 0o600)
     try:
         fchmod_private(fd, 0o600)
@@ -63,13 +68,13 @@ def save(token: str) -> str:
     return token
 
 
-def forget() -> bool:
-    p = path()
+def forget(kind: str = "score") -> bool:
+    p = path(kind)
     existed = p.exists()
     p.unlink(missing_ok=True)
     return existed
 
 
-def status() -> dict:
-    t = load()
+def status(kind: str = "score") -> dict:
+    t = load(kind)
     return {"saved": bool(t), "preview": preview(t)}
